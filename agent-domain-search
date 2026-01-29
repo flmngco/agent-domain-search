@@ -1,0 +1,775 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Domain Research CLI - Wraps Fastly Domain Research API for LLM agents
+# Exit codes: 0=success, 1=error, 2=partial results
+
+# Set up fd 3 to point to stdout for error output from subshells
+exec 3>&1
+
+# Constants
+readonly API_BASE="https://api.fastly.com"
+readonly SUGGEST_ENDPOINT="/domain-management/v1/tools/suggest"
+readonly STATUS_ENDPOINT="/domain-management/v1/tools/status"
+readonly TIMEOUT=30
+readonly VERSION="1.0.0"
+
+# Global options
+OUTPUT_FORMAT="json"
+
+# Colors (disabled if not a terminal)
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[0;33m'
+    NC='\033[0m'
+else
+    RED=''
+    GREEN=''
+    YELLOW=''
+    NC=''
+fi
+
+#######################################
+# Print error message to stderr
+#######################################
+error() {
+    echo -e "${RED}error:${NC} $1" >&2
+}
+
+#######################################
+# Print warning message to stderr
+#######################################
+warn() {
+    echo -e "${YELLOW}warning:${NC} $1" >&2
+}
+
+#######################################
+# Print success message to stderr
+#######################################
+success() {
+    echo -e "${GREEN}$1${NC}" >&2
+}
+
+#######################################
+# Output JSON error and exit
+# Note: Uses fd 3 to output even from subshells
+#######################################
+json_error() {
+    local message="$1"
+    local code="${2:-1}"
+    if [[ "$OUTPUT_FORMAT" == "json" ]]; then
+        jq -n --arg msg "$message" --arg code "$code" \
+            '{"success": false, "error": $msg, "exit_code": ($code | tonumber)}' >&3
+    else
+        error "$message"
+    fi
+    exit "$code"
+}
+
+#######################################
+# Check for required dependencies
+#######################################
+check_dependencies() {
+    local missing=()
+
+    if ! command -v curl &> /dev/null; then
+        missing+=("curl")
+    fi
+
+    if ! command -v jq &> /dev/null; then
+        missing+=("jq")
+    fi
+
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        json_error "Missing required dependencies: ${missing[*]}. Please install them first."
+    fi
+}
+
+#######################################
+# Check API key is set
+#######################################
+check_api_key() {
+    if [[ -z "${FASTLY_API_KEY:-}" ]]; then
+        json_error "FASTLY_API_KEY environment variable is not set. Export it with: export FASTLY_API_KEY='your-key'"
+    fi
+}
+
+#######################################
+# URL encode a string
+#######################################
+url_encode() {
+    local string="$1"
+    local encoded=""
+    local length=${#string}
+
+    for (( i = 0; i < length; i++ )); do
+        local c="${string:i:1}"
+        case "$c" in
+            [a-zA-Z0-9.~_-])
+                encoded+="$c"
+                ;;
+            ' ')
+                encoded+="+"
+                ;;
+            *)
+                encoded+=$(printf '%%%02X' "'$c")
+                ;;
+        esac
+    done
+
+    echo "$encoded"
+}
+
+#######################################
+# Make API request
+# Arguments:
+#   $1 - HTTP method (GET, POST, etc.)
+#   $2 - Endpoint path
+#   $3 - Query string (optional)
+# Returns:
+#   JSON response or error
+#######################################
+api_request() {
+    local method="$1"
+    local endpoint="$2"
+    local query="${3:-}"
+    local url="${API_BASE}${endpoint}"
+
+    if [[ -n "$query" ]]; then
+        url="${url}?${query}"
+    fi
+
+    local response
+    local http_code
+    local temp_file
+    temp_file=$(mktemp)
+
+    # Make request, capture body and status code separately
+    http_code=$(curl -s -w "%{http_code}" \
+        --max-time "$TIMEOUT" \
+        -X "$method" \
+        -H "Fastly-Key: ${FASTLY_API_KEY}" \
+        -H "Accept: application/json" \
+        -o "$temp_file" \
+        "$url" 2>/dev/null) || {
+        local curl_exit=$?
+        rm -f "$temp_file"
+        case $curl_exit in
+            6)
+                json_error "Could not resolve host. Check your internet connection."
+                ;;
+            7)
+                json_error "Failed to connect to API server."
+                ;;
+            28)
+                json_error "Request timed out after ${TIMEOUT}s."
+                ;;
+            *)
+                json_error "Network error (curl exit code: $curl_exit)"
+                ;;
+        esac
+    }
+
+    response=$(cat "$temp_file")
+    rm -f "$temp_file"
+
+    # Check HTTP status
+    case "$http_code" in
+        2*)
+            # Success - validate JSON
+            if ! echo "$response" | jq -e . > /dev/null 2>&1; then
+                json_error "Invalid JSON response from API"
+            fi
+            echo "$response"
+            ;;
+        401)
+            json_error "Authentication failed. Check your FASTLY_API_KEY."
+            ;;
+        403)
+            json_error "Access forbidden. Your API key may not have permission for this endpoint."
+            ;;
+        404)
+            json_error "Endpoint not found. The API may have changed."
+            ;;
+        429)
+            json_error "Rate limited. Please wait before making more requests."
+            ;;
+        4*)
+            local msg
+            msg=$(echo "$response" | jq -r '.detail // .message // .error // "Bad request"' 2>/dev/null || echo "Bad request (HTTP $http_code)")
+            json_error "API error: $msg"
+            ;;
+        5*)
+            json_error "Server error (HTTP $http_code). Try again later."
+            ;;
+        *)
+            json_error "Unexpected HTTP status: $http_code"
+            ;;
+    esac
+}
+
+#######################################
+# Format suggest results for table output
+#######################################
+format_suggest_table() {
+    local json="$1"
+    echo "DOMAIN SUGGESTIONS"
+    echo "=================="
+    echo "$json" | jq -r '.results[]?.domain // empty' | while read -r domain; do
+        [[ -n "$domain" ]] && echo "  $domain"
+    done
+}
+
+#######################################
+# Format status results for table output
+#######################################
+format_status_table() {
+    local json="$1"
+    local domain status
+
+    domain=$(echo "$json" | jq -r '.domain // "unknown"')
+    status=$(echo "$json" | jq -r '.status // "UNKNOWN"')
+
+    echo "DOMAIN STATUS"
+    echo "============="
+    printf "  Domain: %s\n" "$domain"
+    printf "  Status: "
+
+    case "$status" in
+        AVAILABLE|available)
+            echo -e "${GREEN}AVAILABLE${NC}"
+            ;;
+        TAKEN|taken|registered)
+            echo -e "${RED}TAKEN${NC}"
+            ;;
+        *)
+            echo -e "${YELLOW}$status${NC}"
+            ;;
+    esac
+
+    # Show additional info if present
+    if echo "$json" | jq -e '.price' > /dev/null 2>&1; then
+        local price
+        price=$(echo "$json" | jq -r '.price')
+        printf "  Price: %s\n" "$price"
+    fi
+}
+
+#######################################
+# Format search results for table output
+#######################################
+format_search_table() {
+    local json="$1"
+
+    echo "DOMAIN SEARCH RESULTS"
+    echo "====================="
+    printf "%-40s %s\n" "DOMAIN" "STATUS"
+    printf "%-40s %s\n" "------" "------"
+
+    echo "$json" | jq -r '.data.results[]? | "\(.domain)\t\(.status)"' | while IFS=$'\t' read -r domain status; do
+        local status_display
+        case "$status" in
+            AVAILABLE|available)
+                status_display="${GREEN}AVAILABLE${NC}"
+                ;;
+            TAKEN|taken|registered)
+                status_display="${RED}TAKEN${NC}"
+                ;;
+            *)
+                status_display="${YELLOW}${status}${NC}"
+                ;;
+        esac
+        printf "%-40s %b\n" "$domain" "$status_display"
+    done
+}
+
+#######################################
+# Validate domain format
+#######################################
+validate_domain() {
+    local domain="$1"
+
+    # Basic domain validation
+    if [[ -z "$domain" ]]; then
+        json_error "Domain cannot be empty"
+    fi
+
+    # Check for valid domain characters
+    if [[ ! "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$ ]]; then
+        json_error "Invalid domain format: $domain"
+    fi
+}
+
+#######################################
+# Command: suggest
+# Get domain suggestions for a query
+#######################################
+cmd_suggest() {
+    local query=""
+    local defaults=""
+    local keywords=""
+    local location=""
+    local vendor=""
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --defaults=*)
+                defaults="${1#*=}"
+                shift
+                ;;
+            --keywords=*)
+                keywords="${1#*=}"
+                shift
+                ;;
+            --location=*)
+                location="${1#*=}"
+                shift
+                ;;
+            --vendor=*)
+                vendor="${1#*=}"
+                shift
+                ;;
+            --format=*)
+                OUTPUT_FORMAT="${1#*=}"
+                shift
+                ;;
+            --help|-h)
+                show_suggest_help
+                exit 0
+                ;;
+            -*)
+                json_error "Unknown option: $1. Use --help for usage."
+                ;;
+            *)
+                if [[ -z "$query" ]]; then
+                    query="$1"
+                else
+                    json_error "Unexpected argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Validate required args
+    if [[ -z "$query" ]]; then
+        json_error "Query is required. Usage: $0 suggest \"your query\" [options]"
+    fi
+
+    # Build query string
+    local query_string="query=$(url_encode "$query")"
+
+    [[ -n "$defaults" ]] && query_string+="&defaults=$(url_encode "$defaults")"
+    [[ -n "$keywords" ]] && query_string+="&keywords=$(url_encode "$keywords")"
+    [[ -n "$location" ]] && query_string+="&location=$(url_encode "$location")"
+    [[ -n "$vendor" ]] && query_string+="&vendor=$(url_encode "$vendor")"
+
+    # Make request
+    local response
+    response=$(api_request "GET" "$SUGGEST_ENDPOINT" "$query_string")
+
+    # Output
+    if [[ "$OUTPUT_FORMAT" == "table" ]]; then
+        format_suggest_table "$response"
+    else
+        # Add success wrapper for JSON output
+        echo "$response" | jq '{success: true, data: .}'
+    fi
+}
+
+#######################################
+# Command: status
+# Check domain availability
+#######################################
+cmd_status() {
+    local domain=""
+    local estimate=false
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --estimate)
+                estimate=true
+                shift
+                ;;
+            --format=*)
+                OUTPUT_FORMAT="${1#*=}"
+                shift
+                ;;
+            --help|-h)
+                show_status_help
+                exit 0
+                ;;
+            -*)
+                json_error "Unknown option: $1. Use --help for usage."
+                ;;
+            *)
+                if [[ -z "$domain" ]]; then
+                    domain="$1"
+                else
+                    json_error "Unexpected argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Validate required args
+    if [[ -z "$domain" ]]; then
+        json_error "Domain is required. Usage: $0 status example.com [--estimate]"
+    fi
+
+    validate_domain "$domain"
+
+    # Build query string
+    local query_string="domain=$(url_encode "$domain")"
+    [[ "$estimate" == true ]] && query_string+="&estimate=true"
+
+    # Make request
+    local response
+    response=$(api_request "GET" "$STATUS_ENDPOINT" "$query_string")
+
+    # Output
+    if [[ "$OUTPUT_FORMAT" == "table" ]]; then
+        format_status_table "$response"
+    else
+        echo "$response" | jq '{success: true, data: .}'
+    fi
+}
+
+#######################################
+# Command: search
+# Suggest + status combo
+#######################################
+cmd_search() {
+    local query=""
+    local limit=10
+    local defaults=""
+    local keywords=""
+    local location=""
+    local vendor=""
+
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --limit=*)
+                limit="${1#*=}"
+                shift
+                ;;
+            --defaults=*)
+                defaults="${1#*=}"
+                shift
+                ;;
+            --keywords=*)
+                keywords="${1#*=}"
+                shift
+                ;;
+            --location=*)
+                location="${1#*=}"
+                shift
+                ;;
+            --vendor=*)
+                vendor="${1#*=}"
+                shift
+                ;;
+            --format=*)
+                OUTPUT_FORMAT="${1#*=}"
+                shift
+                ;;
+            --help|-h)
+                show_search_help
+                exit 0
+                ;;
+            -*)
+                json_error "Unknown option: $1. Use --help for usage."
+                ;;
+            *)
+                if [[ -z "$query" ]]; then
+                    query="$1"
+                else
+                    json_error "Unexpected argument: $1"
+                fi
+                shift
+                ;;
+        esac
+    done
+
+    # Validate required args
+    if [[ -z "$query" ]]; then
+        json_error "Query is required. Usage: $0 search \"your query\" [--limit=10]"
+    fi
+
+    # Validate limit is a number
+    if ! [[ "$limit" =~ ^[0-9]+$ ]]; then
+        json_error "Limit must be a positive integer"
+    fi
+
+    # Build suggest query string
+    local query_string="query=$(url_encode "$query")"
+    [[ -n "$defaults" ]] && query_string+="&defaults=$(url_encode "$defaults")"
+    [[ -n "$keywords" ]] && query_string+="&keywords=$(url_encode "$keywords")"
+    [[ -n "$location" ]] && query_string+="&location=$(url_encode "$location")"
+    [[ -n "$vendor" ]] && query_string+="&vendor=$(url_encode "$vendor")"
+
+    # Get suggestions
+    local suggest_response
+    suggest_response=$(api_request "GET" "$SUGGEST_ENDPOINT" "$query_string")
+
+    # Extract domains (limit them) - API returns .results[].domain
+    local domains
+    domains=$(echo "$suggest_response" | jq -r ".results[:$limit][].domain?" 2>/dev/null || echo "")
+
+    if [[ -z "$domains" ]]; then
+        if [[ "$OUTPUT_FORMAT" == "table" ]]; then
+            echo "No suggestions found for query: $query"
+        else
+            jq -n '{"success": true, "data": {"query": $query, "results": []}}' --arg query "$query"
+        fi
+        exit 0
+    fi
+
+    # Check status for each domain
+    local results=()
+    local partial=false
+    local checked=0
+    local errors=0
+
+    while IFS= read -r domain; do
+        [[ -z "$domain" ]] && continue
+
+        local status_query="domain=$(url_encode "$domain")&estimate=true"
+        local status_response
+
+        if status_response=$(api_request "GET" "$STATUS_ENDPOINT" "$status_query" 2>/dev/null); then
+            local status
+            status=$(echo "$status_response" | jq -r '.status // "UNKNOWN"')
+            results+=("{\"domain\":\"$domain\",\"status\":\"$status\"}")
+            ((checked++))
+        else
+            # Partial failure - continue with others
+            results+=("{\"domain\":\"$domain\",\"status\":\"ERROR\"}")
+            ((errors++))
+            partial=true
+        fi
+    done <<< "$domains"
+
+    # Build final JSON
+    local results_json
+    results_json=$(printf '%s\n' "${results[@]}" | jq -s '.')
+
+    local final_json
+    final_json=$(jq -n \
+        --arg query "$query" \
+        --argjson results "$results_json" \
+        --argjson checked "$checked" \
+        --argjson errors "$errors" \
+        '{
+            success: true,
+            data: {
+                query: $query,
+                checked: $checked,
+                errors: $errors,
+                results: $results
+            }
+        }')
+
+    # Output
+    if [[ "$OUTPUT_FORMAT" == "table" ]]; then
+        format_search_table "$final_json"
+        if [[ "$partial" == true ]]; then
+            warn "Some domains could not be checked ($errors errors)"
+        fi
+    else
+        echo "$final_json"
+    fi
+
+    # Exit code 2 for partial results
+    if [[ "$partial" == true ]]; then
+        exit 2
+    fi
+}
+
+#######################################
+# Help functions
+#######################################
+show_suggest_help() {
+    cat << 'EOF'
+Usage: agent-domain-search suggest <query> [options]
+
+Get domain name suggestions based on a search query.
+
+Arguments:
+  query                 Search query (e.g., "coffee shop")
+
+Options:
+  --defaults=ZONES      Comma-separated default zones (e.g., com,net,io)
+  --keywords=WORDS      Comma-separated relevance keywords (e.g., food,cafe)
+  --location=CODE       Two-letter country code for geo-relevant zones (e.g., us)
+  --vendor=REGISTRAR    Filter by registrar (e.g., dnsimple.com)
+  --format=FORMAT       Output format: json (default) or table
+  -h, --help            Show this help message
+
+Examples:
+  agent-domain-search suggest "coffee shop"
+  agent-domain-search suggest "tech startup" --defaults=com,io --location=us
+  agent-domain-search suggest "bakery" --format=table
+EOF
+}
+
+show_status_help() {
+    cat << 'EOF'
+Usage: agent-domain-search status <domain> [options]
+
+Check the availability of a specific domain.
+
+Arguments:
+  domain                Domain to check (e.g., example.com)
+
+Options:
+  --estimate            Use faster DNS/aftermarket-level check instead of
+                        precise registry-level check
+  --format=FORMAT       Output format: json (default) or table
+  -h, --help            Show this help message
+
+Examples:
+  agent-domain-search status example.com
+  agent-domain-search status mycoolsite.io --estimate
+  agent-domain-search status test.net --format=table
+EOF
+}
+
+show_search_help() {
+    cat << 'EOF'
+Usage: agent-domain-search search <query> [options]
+
+Get domain suggestions and check availability for each (convenience command).
+
+Arguments:
+  query                 Search query (e.g., "coffee shop")
+
+Options:
+  --limit=N             Maximum domains to check (default: 10)
+  --defaults=ZONES      Comma-separated default zones (e.g., com,net,io)
+  --keywords=WORDS      Comma-separated relevance keywords (e.g., food,cafe)
+  --location=CODE       Two-letter country code for geo-relevant zones (e.g., us)
+  --vendor=REGISTRAR    Filter by registrar (e.g., dnsimple.com)
+  --format=FORMAT       Output format: json (default) or table
+  -h, --help            Show this help message
+
+Examples:
+  agent-domain-search search "coffee shop"
+  agent-domain-search search "tech startup" --limit=5 --defaults=com,io
+  agent-domain-search search "bakery" --format=table
+EOF
+}
+
+show_help() {
+    cat << 'EOF'
+Domain Research CLI - Fastly Domain Research API wrapper
+
+Usage: agent-domain-search <command> [arguments] [options]
+
+Commands:
+  suggest <query>       Get domain name suggestions
+  status <domain>       Check domain availability
+  search <query>        Suggest + check availability (combo)
+
+Global Options:
+  --format=FORMAT       Output format: json (default) or table
+  -h, --help            Show help (use with command for detailed help)
+  -v, --version         Show version
+
+Environment Variables:
+  FASTLY_API_KEY        Required. Your Fastly API key.
+
+Exit Codes:
+  0                     Success
+  1                     Error
+  2                     Partial results (some operations failed)
+
+Examples:
+  export FASTLY_API_KEY="your-api-key"
+  agent-domain-search suggest "coffee shop" --defaults=com,net
+  agent-domain-search status example.com --estimate
+  agent-domain-search search "tech startup" --limit=5
+
+For command-specific help, use: agent-domain-search <command> --help
+EOF
+}
+
+#######################################
+# Main entry point
+#######################################
+main() {
+    # Check dependencies first
+    check_dependencies
+
+    # Handle no arguments
+    if [[ $# -eq 0 ]]; then
+        show_help
+        exit 0
+    fi
+
+    # Parse global options and command
+    local command=""
+    local args=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                show_help
+                exit 0
+                ;;
+            -v|--version)
+                echo "agent-domain-search version $VERSION"
+                exit 0
+                ;;
+            suggest|status|search)
+                command="$1"
+                shift
+                args=("$@")
+                break
+                ;;
+            *)
+                json_error "Unknown command: $1. Use --help for usage."
+                ;;
+        esac
+    done
+
+    # Check API key for commands that need it (skip if --help is in args)
+    if [[ -n "$command" ]]; then
+        local needs_api_key=true
+        if [[ ${#args[@]} -gt 0 ]]; then
+            for arg in "${args[@]}"; do
+                if [[ "$arg" == "--help" || "$arg" == "-h" ]]; then
+                    needs_api_key=false
+                    break
+                fi
+            done
+        fi
+        if [[ "$needs_api_key" == true ]]; then
+            check_api_key
+        fi
+    fi
+
+    # Execute command
+    case "$command" in
+        suggest)
+            cmd_suggest "${args[@]+"${args[@]}"}"
+            ;;
+        status)
+            cmd_status "${args[@]+"${args[@]}"}"
+            ;;
+        search)
+            cmd_search "${args[@]+"${args[@]}"}"
+            ;;
+        *)
+            json_error "Unknown command: $command"
+            ;;
+    esac
+}
+
+# Run main
+main "$@"
